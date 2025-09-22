@@ -82,6 +82,13 @@ impl SyncEngine {
         println!("Starting sync engine...");
         println!("✓ Node ID: {}", self.sync_state.device_info.node_id);
 
+        let local_addrs = self.endpoint.bound_sockets();
+        if let Some(addr) = local_addrs.iter().next() {
+            println!("✓ Listening on: {}", addr);
+        }
+
+        self.scan_and_share_files().await?;
+
         let (watcher, mut file_changes) = FileWatcher::new(self.sync_state.sync_root.clone());
         watcher.start()?;
 
@@ -90,10 +97,26 @@ impl SyncEngine {
         loop {
             tokio::select! {
                 Some(change) = file_changes.recv() => {
-                    self.handle_file_change(change).await?;
+                    if let Err(e) = self.handle_file_change(change).await {
+                        tracing::error!("Error handling file change: {}", e);
+                    }
+
+                    for peer_id in self.sync_state.connected_peers.clone() {
+                        if let Err(e) = self.trigger_sync_with_peer(peer_id).await {
+                            tracing::error!("Error syncing with peer {}: {}", peer_id, e);
+                        }
+                    }
                 }
-                _ = tokio::time::sleep(tokio::time::Duration::from_secs(30)) => {
-                    self.sync_with_peers().await?;
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(10)) => {
+                    if let Err(e) = self.sync_with_peers().await {
+                        tracing::error!("Error in periodic sync: {}", e);
+                    }
+
+                    for peer_id in self.sync_state.connected_peers.clone() {
+                        if let Err(e) = self.trigger_sync_with_peer(peer_id).await {
+                            tracing::error!("Error syncing with peer {}: {}", peer_id, e);
+                        }
+                    }
                 }
             }
         }
@@ -109,6 +132,39 @@ impl SyncEngine {
 
         self.sync_state.connected_peers.push(peer_id);
         println!("✓ Connected to peer: {}", peer_id);
+
+        Ok(())
+    }
+
+    pub async fn connect_to_peer_direct(&mut self, peer_id: iroh::NodeId, addr: std::net::SocketAddr) -> Result<()> {
+        let mut node_addr = NodeAddr::new(peer_id);
+        node_addr = node_addr.with_direct_addresses(vec![addr]);
+
+        let conn = self.endpoint
+            .connect(node_addr, TreesyncProtocol::ALPN)
+            .await?;
+
+        self.protocol.clone().initiate_sync(conn).await?;
+
+        self.sync_state.connected_peers.push(peer_id);
+        println!("✓ Connected to peer: {} at {}", peer_id, addr);
+
+        self.scan_and_share_files().await?;
+
+        Ok(())
+    }
+
+    async fn trigger_sync_with_peer(&self, peer_id: iroh::NodeId) -> Result<()> {
+        let node_addr = NodeAddr::new(peer_id);
+
+        match self.endpoint.connect(node_addr, TreesyncProtocol::ALPN).await {
+            Ok(conn) => {
+                self.protocol.clone().initiate_sync(conn).await?;
+            }
+            Err(e) => {
+                tracing::debug!("Could not sync with peer {}: {}", peer_id, e);
+            }
+        }
 
         Ok(())
     }
@@ -134,6 +190,11 @@ impl SyncEngine {
         let node_id = parts[1].parse()?;
 
         Ok((namespace, node_id))
+    }
+
+    pub async fn scan_and_share_files(&mut self) -> Result<()> {
+        self.scan_directory(&self.sync_state.sync_root.clone()).await?;
+        Ok(())
     }
 
     async fn scan_directory(&mut self, path: &Path) -> Result<()> {
@@ -180,12 +241,16 @@ impl SyncEngine {
                     return Ok(());
                 }
 
+                let metadata = tokio::fs::metadata(&path).await?;
+                if metadata.is_dir() {
+                    return Ok(());
+                }
+
                 let relative_path = path
                     .strip_prefix(&self.sync_state.sync_root)?
                     .to_string_lossy()
                     .to_string();
 
-                let metadata = tokio::fs::metadata(&path).await?;
                 let hash = self.file_store.import_file(&path).await?;
 
                 let file_entry = FileEntry {
@@ -241,12 +306,21 @@ impl SyncEngine {
                 }
             } else {
                 if !self.file_store.has_blob(&entry.content_hash).await? {
+                    println!("[{}] Missing blob for: {} (hash: {})",
+                        current_time_str(), entry.path, entry.content_hash);
+
                     continue;
                 }
 
-                self.file_store.export_file(entry.content_hash, &full_path).await?;
-                println!("[{}] Synced: {} from {}",
-                    current_time_str(), entry.path, entry.device_id);
+                if !full_path.exists() {
+                    if let Some(parent) = full_path.parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+
+                    self.file_store.export_file(entry.content_hash, &full_path).await?;
+                    println!("[{}] Synced: {} from {}",
+                        current_time_str(), entry.path, entry.device_id);
+                }
             }
         }
 

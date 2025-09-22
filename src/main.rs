@@ -26,6 +26,9 @@ enum Commands {
     Sync {
         #[arg(default_value = ".")]
         path: PathBuf,
+
+        #[arg(long)]
+        connect: Option<String>,
     },
 
     Invite {
@@ -36,6 +39,16 @@ enum Commands {
     Status {
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+
+    Connect {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        peer_id: String,
+
+        #[arg(long)]
+        addr: Option<String>,
     },
 }
 
@@ -49,14 +62,17 @@ async fn main() -> Result<()> {
         Commands::Init { path, join, device_name } => {
             init_command(path, join, device_name).await?;
         }
-        Commands::Sync { path } => {
-            sync_command(path).await?;
+        Commands::Sync { path, connect } => {
+            sync_command(path, connect).await?;
         }
         Commands::Invite { path } => {
             invite_command(path).await?;
         }
         Commands::Status { path } => {
             status_command(path).await?;
+        }
+        Commands::Connect { path, peer_id, addr } => {
+            connect_command(path, peer_id, addr).await?;
         }
     }
 
@@ -102,7 +118,7 @@ async fn init_command(path: PathBuf, join: Option<String>, device_name: String) 
     Ok(())
 }
 
-async fn sync_command(path: PathBuf) -> Result<()> {
+async fn sync_command(path: PathBuf, connect: Option<String>) -> Result<()> {
     let abs_path = path.canonicalize().unwrap_or(path);
     let config = Config::load(&abs_path)
         .await
@@ -111,6 +127,22 @@ async fn sync_command(path: PathBuf) -> Result<()> {
     println!("Starting sync engine...");
 
     let mut engine = SyncEngine::new(config).await?;
+
+    if let Some(peer_info) = connect {
+        let parts: Vec<&str> = peer_info.split('@').collect();
+        if parts.len() == 2 {
+            let peer_id = parts[0].parse::<iroh::NodeId>()
+                .context("Invalid peer ID")?;
+            let addr = parts[1].parse::<std::net::SocketAddr>()
+                .context("Invalid socket address")?;
+
+            println!("Connecting to peer {} at {}", peer_id, addr);
+            engine.connect_to_peer_direct(peer_id, addr).await?;
+        } else {
+            anyhow::bail!("Connect format should be: PEER_ID@IP:PORT");
+        }
+    }
+
     engine.start_sync().await?;
 
     Ok(())
@@ -148,5 +180,31 @@ async fn status_command(path: PathBuf) -> Result<()> {
     let engine = SyncEngine::new(config).await?;
     engine.show_status().await?;
 
+    Ok(())
+}
+
+async fn connect_command(path: PathBuf, peer_id_str: String, addr: Option<String>) -> Result<()> {
+    let abs_path = path.canonicalize().unwrap_or(path);
+    let config = Config::load(&abs_path)
+        .await
+        .context("Sync folder not initialized. Run 'treesync init' first")?;
+
+    let mut engine = SyncEngine::new(config).await?;
+
+    let peer_id = peer_id_str.parse::<iroh::NodeId>()
+        .context("Invalid peer ID")?;
+
+    if let Some(addr_str) = addr {
+        let socket_addr = addr_str.parse::<std::net::SocketAddr>()
+            .context("Invalid socket address")?;
+
+        println!("Connecting to {} at {}", peer_id, socket_addr);
+        engine.connect_to_peer_direct(peer_id, socket_addr).await?;
+    } else {
+        println!("Connecting to {} (using discovery)", peer_id);
+        engine.connect_to_peer(peer_id).await?;
+    }
+
+    println!("Connection established!");
     Ok(())
 }

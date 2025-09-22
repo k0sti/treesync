@@ -52,28 +52,53 @@ async fn watch_directory(
 
     watcher.watch(path, RecursiveMode::Recursive)?;
 
-    while let Some(event) = notify_rx.recv().await {
-        if should_ignore_path(&event.paths) {
-            continue;
-        }
+    loop {
+        match notify_rx.recv().await {
+            Some(event) => {
+                if should_ignore_path(&event.paths) {
+                    continue;
+                }
 
-        match event.kind {
-            EventKind::Create(_) => {
-                for path in event.paths {
-                    tx.send(FileChange::Created(path))?;
+                let result: Result<()> = match event.kind {
+                    EventKind::Create(_) => {
+                        for path in event.paths {
+                            if let Err(e) = tx.send(FileChange::Created(path)) {
+                                tracing::error!("Failed to send create event: {}", e);
+                                return Err(anyhow::anyhow!("Channel closed"));
+                            }
+                        }
+                        Ok(())
+                    }
+                    EventKind::Modify(_) => {
+                        for path in event.paths {
+                            if let Err(e) = tx.send(FileChange::Modified(path)) {
+                                tracing::error!("Failed to send modify event: {}", e);
+                                return Err(anyhow::anyhow!("Channel closed"));
+                            }
+                        }
+                        Ok(())
+                    }
+                    EventKind::Remove(_) => {
+                        for path in event.paths {
+                            if let Err(e) = tx.send(FileChange::Deleted(path)) {
+                                tracing::error!("Failed to send delete event: {}", e);
+                                return Err(anyhow::anyhow!("Channel closed"));
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(())
+                };
+
+                if let Err(e) = result {
+                    tracing::error!("Error handling event: {}", e);
+                    break;
                 }
             }
-            EventKind::Modify(_) => {
-                for path in event.paths {
-                    tx.send(FileChange::Modified(path))?;
-                }
+            None => {
+                tracing::info!("File watcher channel closed, stopping");
+                break;
             }
-            EventKind::Remove(_) => {
-                for path in event.paths {
-                    tx.send(FileChange::Deleted(path))?;
-                }
-            }
-            _ => {}
         }
     }
 
