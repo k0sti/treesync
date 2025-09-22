@@ -1,0 +1,9 @@
+sync_root = "/home/k0/work/sec-05/treesync-vibe2"
+device_name = "default-device"
+namespace_key = "e1cc6bf6a758af98c3e31b8b2ba214732b45876ef3536c8d189f069e090493ef"
+ignore_patterns = [
+    ".treesync/",
+    "*.tmp",
+    ".DS_Store",
+    "Thumbs.db",
+]

@@ -22,7 +22,7 @@ pub struct SyncEngine {
     protocol: Arc<TreesyncProtocol>,
     file_store: FileStore,
     sync_state: SyncState,
-    endpoint: Endpoint,
+    pub endpoint: Endpoint,
 }
 
 impl SyncEngine {
@@ -89,6 +89,11 @@ impl SyncEngine {
         let local_addrs = self.endpoint.bound_sockets();
         if let Some(addr) = local_addrs.iter().next() {
             println!("✓ Listening on: {}", addr);
+            println!();
+            println!("To connect from another node, run:");
+            println!("  treesync sync <path> --connect {}@{}",
+                self.sync_state.device_info.node_id, addr);
+            println!();
         }
 
         self.scan_and_share_files().await?;
@@ -184,26 +189,40 @@ impl SyncEngine {
     }
 
     pub fn get_invite_code(&self) -> String {
-        format!("ticket_{}_{}",
+        let addrs = self.endpoint.bound_sockets();
+        let addr = addrs.iter()
+            .find(|a| !a.ip().is_loopback() && !a.ip().is_unspecified())
+            .or_else(|| addrs.iter().find(|a| !a.ip().is_unspecified()))
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "no-addr".to_string());
+
+        format!("ticket_{}_{}_{}",
             hex::encode(&self.sync_state.namespace_key),
-            self.sync_state.device_info.node_id
+            self.sync_state.device_info.node_id,
+            addr
         )
     }
 
-    pub fn parse_invite_code(code: &str) -> Result<(Vec<u8>, iroh::NodeId)> {
+    pub fn parse_invite_code(code: &str) -> Result<(Vec<u8>, iroh::NodeId, Option<std::net::SocketAddr>)> {
         let parts: Vec<&str> = code.strip_prefix("ticket_")
             .context("Invalid invite code format")?
             .split('_')
             .collect();
 
-        if parts.len() != 2 {
+        if parts.len() < 2 || parts.len() > 3 {
             anyhow::bail!("Invalid invite code format");
         }
 
         let namespace = hex::decode(parts[0])?;
         let node_id = parts[1].parse()?;
 
-        Ok((namespace, node_id))
+        let addr = if parts.len() == 3 && parts[2] != "no-addr" {
+            parts[2].parse::<std::net::SocketAddr>().ok()
+        } else {
+            None
+        };
+
+        Ok((namespace, node_id, addr))
     }
 
     pub async fn scan_and_share_files(&mut self) -> Result<()> {

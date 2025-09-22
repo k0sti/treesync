@@ -37,7 +37,7 @@ echo
 echo "1. Initializing node 1..."
 $BINARY init "$TEST_DIR1" --device-name "test-device-1"
 
-NAMESPACE=$($BINARY invite "$TEST_DIR1" | grep -A3 "Invite Code" | tail -1 | tr -d ' ' | cut -d'_' -f2)
+NAMESPACE=$($BINARY invite "$TEST_DIR1" | grep -A3 "Invite Code" | tail -1 | tr -d ' ' | sed 's/ticket_//' | cut -d'_' -f1)
 echo "   Namespace: $NAMESPACE"
 
 echo

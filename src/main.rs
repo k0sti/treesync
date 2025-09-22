@@ -34,6 +34,9 @@ enum Commands {
     Invite {
         #[arg(default_value = ".")]
         path: PathBuf,
+
+        #[arg(long)]
+        host: Option<String>,
     },
 
     Status {
@@ -65,8 +68,8 @@ async fn main() -> Result<()> {
         Commands::Sync { path, connect } => {
             sync_command(path, connect).await?;
         }
-        Commands::Invite { path } => {
-            invite_command(path).await?;
+        Commands::Invite { path, host } => {
+            invite_command(path, host).await?;
         }
         Commands::Status { path } => {
             status_command(path).await?;
@@ -86,7 +89,7 @@ async fn init_command(path: PathBuf, join: Option<String>, device_name: String) 
         println!("Joining existing sync group...");
         println!("Device name: {}", device_name);
 
-        let (namespace, remote_node_id) = SyncEngine::parse_invite_code(&invite_code)?;
+        let (namespace, remote_node_id, addr) = SyncEngine::parse_invite_code(&invite_code)?;
 
         let mut config = Config::new(abs_path.clone(), device_name);
         config.namespace_key = hex::encode(&namespace);
@@ -95,9 +98,14 @@ async fn init_command(path: PathBuf, join: Option<String>, device_name: String) 
         engine.init_folder().await?;
 
         println!("\n✓ Connected to sync group");
-        println!("Connecting to peer: {}", remote_node_id);
 
-        engine.connect_to_peer(remote_node_id).await?;
+        if let Some(socket_addr) = addr {
+            println!("Connecting to peer: {} at {}", remote_node_id, socket_addr);
+            engine.connect_to_peer_direct(remote_node_id, socket_addr).await?;
+        } else {
+            println!("Connecting to peer: {}", remote_node_id);
+            engine.connect_to_peer(remote_node_id).await?;
+        }
 
         println!("\nInitial sync complete!");
         println!("To continue syncing: treesync sync");
@@ -148,14 +156,29 @@ async fn sync_command(path: PathBuf, connect: Option<String>) -> Result<()> {
     Ok(())
 }
 
-async fn invite_command(path: PathBuf) -> Result<()> {
+async fn invite_command(path: PathBuf, host: Option<String>) -> Result<()> {
     let abs_path = path.canonicalize().unwrap_or(path);
     let config = Config::load(&abs_path)
         .await
         .context("Sync folder not initialized. Run 'treesync init' first")?;
 
     let engine = SyncEngine::new(config).await?;
-    let invite_code = engine.get_invite_code();
+    let mut invite_code = engine.get_invite_code();
+
+    // If host is provided, replace the address part
+    if let Some(hostname) = host {
+        let parts: Vec<&str> = invite_code.split('_').collect();
+        if parts.len() == 3 {
+            let port = engine.endpoint.bound_sockets()
+                .iter()
+                .next()
+                .map(|a| a.port())
+                .unwrap_or(0);
+
+            invite_code = format!("{}_{}_{}:{}",
+                parts[0], parts[1], hostname, port);
+        }
+    }
 
     println!("🎫 Invite Code");
     println!("══════════════");
@@ -163,10 +186,12 @@ async fn invite_command(path: PathBuf) -> Result<()> {
     println!("{}", invite_code);
     println!();
     println!("Share this code with other devices to join this sync group.");
-    println!("The invite expires in 24 hours.");
     println!();
     println!("To join on another device, run:");
-    println!("  treesync init --join \"{}\"", invite_code);
+    println!("  treesync init <path> --join \"{}\"", invite_code);
+    println!();
+    println!("Then start syncing:");
+    println!("  treesync sync <path>");
 
     Ok(())
 }
