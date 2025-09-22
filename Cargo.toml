@@ -1,0 +1,26 @@
+[package]
+name = "treesync"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Core - DO NOT CHANGE THESE VERSIONS
+automerge = "=0.6.1"
+iroh = "=0.91.0"
+iroh-blobs = "=0.91.0"
+
+# Supporting libraries - flexible versions
+tokio = { version = "1.40", features = ["full"] }
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+notify = "6.1"
+walkdir = "2.5"
+clap = { version = "4.5", features = ["derive"] }
+blake3 = "1.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "5.0"
+toml = "0.8"
+hex = "0.4"
+chrono = "0.4"
