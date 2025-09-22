@@ -94,21 +94,26 @@ async fn init_command(path: PathBuf, join: Option<String>, device_name: String) 
         let mut config = Config::new(abs_path.clone(), device_name);
         config.namespace_key = hex::encode(&namespace);
 
+        // Save initial peer info
+        if let Some(socket_addr) = addr {
+            config.initial_peers.push(format!("{}@{}", remote_node_id, socket_addr));
+        } else {
+            config.initial_peers.push(remote_node_id.to_string());
+        }
+
         let mut engine = SyncEngine::new(config).await?;
         engine.init_folder().await?;
 
         println!("\n✓ Connected to sync group");
 
+        // Save peer info for later connection
         if let Some(socket_addr) = addr {
-            println!("Connecting to peer: {} at {}", remote_node_id, socket_addr);
-            engine.connect_to_peer_direct(remote_node_id, socket_addr).await?;
+            println!("Will connect to peer: {} at {}", remote_node_id, socket_addr);
         } else {
-            println!("Connecting to peer: {}", remote_node_id);
-            engine.connect_to_peer(remote_node_id).await?;
+            println!("Will connect to peer: {} (using discovery)", remote_node_id);
         }
 
-        println!("\nInitial sync complete!");
-        println!("To continue syncing: treesync sync");
+        println!("\nTo start syncing: treesync sync");
     } else {
         println!("Welcome to treesync!");
         println!("\nSetting up new sync folder: {:?}", abs_path);
@@ -134,7 +139,25 @@ async fn sync_command(path: PathBuf, connect: Option<String>) -> Result<()> {
 
     println!("Starting sync engine...");
 
-    let mut engine = SyncEngine::new(config).await?;
+    let mut engine = SyncEngine::new(config.clone()).await?;
+
+    // Connect to initial peers from config
+    for peer_info in &config.initial_peers {
+        if let Some((peer_id, addr)) = peer_info.split_once('@') {
+            let peer_id = peer_id.parse()?;
+            let socket_addr = addr.parse()?;
+            println!("Connecting to saved peer: {} at {}", peer_id, socket_addr);
+            if let Err(e) = engine.connect_to_peer_direct(peer_id, socket_addr).await {
+                println!("Warning: Could not connect to {}: {}", peer_id, e);
+            }
+        } else {
+            let peer_id = peer_info.parse()?;
+            println!("Connecting to saved peer: {} (using discovery)", peer_id);
+            if let Err(e) = engine.connect_to_peer(peer_id).await {
+                println!("Warning: Could not connect to {}: {}", peer_id, e);
+            }
+        }
+    }
 
     if let Some(peer_info) = connect {
         let parts: Vec<&str> = peer_info.split('@').collect();

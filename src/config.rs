@@ -10,6 +10,7 @@ pub struct Config {
     pub namespace_key: String,
     pub relay_url: Option<String>,
     pub ignore_patterns: Vec<String>,
+    pub initial_peers: Vec<String>,  // List of peer_id@addr for initial connections
 }
 
 impl Config {
@@ -27,6 +28,7 @@ impl Config {
                 ".DS_Store".to_string(),
                 "Thumbs.db".to_string(),
             ],
+            initial_peers: Vec::new(),
         }
     }
 

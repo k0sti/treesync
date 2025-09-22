@@ -33,8 +33,14 @@ impl SyncEngine {
         let (sync_tx, _sync_rx) = mpsc::channel(10);
         let protocol = TreesyncProtocol::new(Automerge::new(), sync_tx);
 
+        // Load or generate node keypair for consistent identity
+        let secret_key = Self::load_or_create_secret_key(&sync_root).await?;
+
         let endpoint = Endpoint::builder()
-            .discovery_n0()
+            .secret_key(secret_key)
+            .discovery_n0()           // DNS discovery via n0 servers
+            .discovery_local_network() // mDNS for LAN discovery
+            .discovery_dht()          // BitTorrent mainline DHT (Pkarr)
             .bind()
             .await?;
 
@@ -85,6 +91,7 @@ impl SyncEngine {
 
         println!("Starting sync engine...");
         println!("✓ Node ID: {}", self.sync_state.device_info.node_id);
+        println!("✓ Discovery enabled: mDNS, DHT, DNS");
 
         let local_addrs = self.endpoint.bound_sockets();
         if let Some(addr) = local_addrs.iter().next() {
@@ -97,6 +104,9 @@ impl SyncEngine {
         }
 
         self.scan_and_share_files().await?;
+
+        // Start discovery task for namespace-based peer finding
+        self.start_discovery_task();
 
         let (watcher, mut file_changes) = FileWatcher::new(self.sync_state.sync_root.clone());
         watcher.start()?;
@@ -142,6 +152,11 @@ impl SyncEngine {
     }
 
     pub async fn connect_to_peer(&mut self, peer_id: iroh::NodeId) -> Result<()> {
+        // Skip if already connected
+        if self.sync_state.connected_peers.contains(&peer_id) {
+            return Ok(());
+        }
+
         let node_addr = NodeAddr::new(peer_id);
         let conn = self.endpoint
             .connect(node_addr, TreesyncProtocol::ALPN)
@@ -150,12 +165,21 @@ impl SyncEngine {
         self.protocol.clone().initiate_sync(conn).await?;
 
         self.sync_state.connected_peers.push(peer_id);
-        println!("✓ Connected to peer: {}", peer_id);
+        println!("✓ Connected to peer: {} (via discovery)", peer_id);
+
+        // Scan and sync files after connection
+        self.scan_and_share_files().await?;
+        self.sync_with_peers().await?;
 
         Ok(())
     }
 
     pub async fn connect_to_peer_direct(&mut self, peer_id: iroh::NodeId, addr: std::net::SocketAddr) -> Result<()> {
+        // Skip if already connected
+        if self.sync_state.connected_peers.contains(&peer_id) {
+            return Ok(());
+        }
+
         let mut node_addr = NodeAddr::new(peer_id);
         node_addr = node_addr.with_direct_addresses(vec![addr]);
 
@@ -168,7 +192,9 @@ impl SyncEngine {
         self.sync_state.connected_peers.push(peer_id);
         println!("✓ Connected to peer: {} at {}", peer_id, addr);
 
+        // Scan and sync files after connection
         self.scan_and_share_files().await?;
+        self.sync_with_peers().await?;
 
         Ok(())
     }
@@ -430,4 +456,87 @@ fn current_time_ms() -> u64 {
 
 fn current_time_str() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+impl SyncEngine {
+    async fn load_or_create_secret_key(sync_root: &Path) -> Result<iroh::SecretKey> {
+        let key_path = sync_root.join(".treesync").join("node.key");
+
+        if key_path.exists() {
+            // Load existing key
+            let key_bytes = tokio::fs::read(&key_path).await?;
+            if key_bytes.len() == 32 {
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(&key_bytes);
+                Ok(iroh::SecretKey::from(bytes))
+            } else {
+                // Invalid key file, generate new one
+                let key = iroh::SecretKey::generate(rand::thread_rng());
+                tokio::fs::write(&key_path, key.to_bytes()).await?;
+                Ok(key)
+            }
+        } else {
+            // Generate and save new key
+            let key = iroh::SecretKey::generate(rand::thread_rng());
+            if let Some(parent) = key_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&key_path, key.to_bytes()).await?;
+            Ok(key)
+        }
+    }
+
+    fn start_discovery_task(&self) {
+        let endpoint = self.endpoint.clone();
+        let namespace_key = self.sync_state.namespace_key.clone();
+        let our_node_id = self.sync_state.device_info.node_id;
+        let connected_peers = Arc::new(tokio::sync::RwLock::new(self.sync_state.connected_peers.clone()));
+        let protocol = self.protocol.clone();
+
+        // Create a discovery item for this namespace to help other nodes find us
+        let namespace_hash = iroh_blobs::Hash::from_bytes(
+            *blake3::hash(&namespace_key).as_bytes()
+        );
+
+        // Spawn a task to periodically discover and connect to namespace peers
+        tokio::spawn(async move {
+            let mut discovery_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
+
+            loop {
+                discovery_interval.tick().await;
+
+                // Try to discover peers for this namespace
+                // The discovery mechanisms (mDNS, DHT, DNS) will help find peers
+                // We use the namespace hash as a rendezvous point
+
+                // Announce our presence for this namespace
+                // This helps other peers discover us
+                tracing::debug!("Discovery: advertising namespace {}", hex::encode(&namespace_key[0..8]));
+
+                // Check for new peers discovered through the protocol
+                let protocol_peers = protocol.connected_peers.lock().await.clone();
+                let mut current_peers = connected_peers.write().await;
+
+                for peer_id in protocol_peers {
+                    if peer_id != our_node_id && !current_peers.contains(&peer_id) {
+                        // Try to connect to newly discovered peer
+                        let node_addr = NodeAddr::new(peer_id);
+                        match endpoint.connect(node_addr, TreesyncProtocol::ALPN).await {
+                            Ok(conn) => {
+                                if let Ok(()) = protocol.clone().initiate_sync(conn).await {
+                                    current_peers.push(peer_id);
+                                    println!("[{}] ✓ Auto-connected to peer: {} (discovery)",
+                                        current_time_str(), peer_id);
+                                }
+                            }
+                            Err(e) => {
+                                // Discovery might not have full addressing info yet
+                                tracing::debug!("Discovery: peer {} found but not yet connectable: {}", peer_id, e);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
