@@ -3,6 +3,7 @@ use iroh_blobs::Hash;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
+#[derive(Clone, Debug)]
 pub struct FileStore {
     sync_root: PathBuf,
     blob_dir: PathBuf,
@@ -67,5 +68,16 @@ impl FileStore {
         fs::read(&blob_path)
             .await
             .context("Failed to read blob")
+    }
+
+    pub async fn store_blob(&self, hash: &Hash, content: &[u8]) -> Result<()> {
+        let hash_bytes = hash.as_bytes();
+        let blob_path = self.blob_dir.join(hex::encode(hash_bytes));
+
+        fs::write(&blob_path, content)
+            .await
+            .context("Failed to store blob")?;
+
+        Ok(())
     }
 }

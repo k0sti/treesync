@@ -1,3 +1,5 @@
+pub mod blob_protocol;
+pub mod blob_sync;
 pub mod config;
 pub mod file_store;
 pub mod protocol;

@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 use walkdir::WalkDir;
 
 use crate::{
+    blob_protocol::BlobProtocol,
+    blob_sync,
     config::Config,
     file_store::FileStore,
     protocol::TreesyncProtocol,
@@ -75,8 +77,10 @@ impl SyncEngine {
     }
 
     pub async fn start_sync(&mut self) -> Result<()> {
+        let blob_protocol = BlobProtocol::new(Arc::new(self.file_store.clone()));
         let _router = Router::builder(self.endpoint.clone())
             .accept(TreesyncProtocol::ALPN, self.protocol.clone())
+            .accept(BlobProtocol::ALPN, blob_protocol)
             .spawn();
 
         println!("Starting sync engine...");
@@ -101,7 +105,12 @@ impl SyncEngine {
                         tracing::error!("Error handling file change: {}", e);
                     }
 
-                    for peer_id in self.sync_state.connected_peers.clone() {
+                    let protocol_peers = self.protocol.connected_peers.lock().await.clone();
+                    let all_peers: Vec<_> = self.sync_state.connected_peers.iter().copied()
+                        .chain(protocol_peers.iter().copied())
+                        .collect();
+
+                    for peer_id in all_peers {
                         if let Err(e) = self.trigger_sync_with_peer(peer_id).await {
                             tracing::error!("Error syncing with peer {}: {}", peer_id, e);
                         }
@@ -112,7 +121,12 @@ impl SyncEngine {
                         tracing::error!("Error in periodic sync: {}", e);
                     }
 
-                    for peer_id in self.sync_state.connected_peers.clone() {
+                    let protocol_peers = self.protocol.connected_peers.lock().await.clone();
+                    let all_peers: Vec<_> = self.sync_state.connected_peers.iter().copied()
+                        .chain(protocol_peers.iter().copied())
+                        .collect();
+
+                    for peer_id in all_peers {
                         if let Err(e) = self.trigger_sync_with_peer(peer_id).await {
                             tracing::error!("Error syncing with peer {}: {}", peer_id, e);
                         }
@@ -290,8 +304,9 @@ impl SyncEngine {
 
     async fn sync_with_peers(&mut self) -> Result<()> {
         let files = self.protocol.get_files().await;
+        let mut missing_blobs = Vec::new();
 
-        for (_path, entry) in files {
+        for (_path, entry) in &files {
             if entry.device_id == self.sync_state.device_info.id {
                 continue;
             }
@@ -308,19 +323,51 @@ impl SyncEngine {
                 if !self.file_store.has_blob(&entry.content_hash).await? {
                     println!("[{}] Missing blob for: {} (hash: {})",
                         current_time_str(), entry.path, entry.content_hash);
-
-                    continue;
+                    missing_blobs.push(entry.content_hash);
                 }
+            }
+        }
 
-                if !full_path.exists() {
-                    if let Some(parent) = full_path.parent() {
-                        tokio::fs::create_dir_all(parent).await?;
+        let protocol_peers = self.protocol.connected_peers.lock().await.clone();
+        let all_peers: Vec<_> = self.sync_state.connected_peers.iter().copied()
+            .chain(protocol_peers.iter().copied())
+            .collect();
+
+        if !missing_blobs.is_empty() && !all_peers.is_empty() {
+            for peer_id in &all_peers {
+                let node_addr = NodeAddr::new(*peer_id);
+                match self.endpoint.connect(node_addr, b"treesync-blob/1").await {
+                    Ok(conn) => {
+                        if let Err(e) = blob_sync::sync_blobs_client(
+                            &conn,
+                            Arc::new(self.file_store.clone()),
+                            missing_blobs.clone()
+                        ).await {
+                            tracing::error!("Failed to sync blobs with {}: {}", peer_id, e);
+                        }
                     }
-
-                    self.file_store.export_file(entry.content_hash, &full_path).await?;
-                    println!("[{}] Synced: {} from {}",
-                        current_time_str(), entry.path, entry.device_id);
+                    Err(e) => {
+                        tracing::debug!("Could not connect for blob sync with {}: {}", peer_id, e);
+                    }
                 }
+            }
+        }
+
+        for (_path, entry) in files {
+            if entry.device_id == self.sync_state.device_info.id || entry.deleted {
+                continue;
+            }
+
+            let full_path = self.sync_state.sync_root.join(&entry.path);
+
+            if !full_path.exists() && self.file_store.has_blob(&entry.content_hash).await? {
+                if let Some(parent) = full_path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+
+                self.file_store.export_file(entry.content_hash, &full_path).await?;
+                println!("[{}] Synced: {} from {}",
+                    current_time_str(), entry.path, entry.device_id);
             }
         }
 

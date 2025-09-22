@@ -20,6 +20,7 @@ pub struct TreesyncProtocol {
     inner: Arc<Mutex<Automerge>>,
     sync_finished: mpsc::Sender<Automerge>,
     files: Arc<Mutex<HashMap<String, FileEntry>>>,
+    pub connected_peers: Arc<Mutex<Vec<iroh::NodeId>>>,
 }
 
 impl TreesyncProtocol {
@@ -30,6 +31,7 @@ impl TreesyncProtocol {
             inner: Arc::new(Mutex::new(doc)),
             sync_finished,
             files: Arc::new(Mutex::new(HashMap::new())),
+            connected_peers: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -123,7 +125,9 @@ impl TreesyncProtocol {
         Ok(())
     }
 
-    pub async fn respond_sync(&self, conn: Connection) -> Result<()> {
+    pub async fn respond_sync(&self, conn: Connection) -> Result<iroh::NodeId> {
+        let remote_id = conn.remote_node_id()?;
+
         let (mut send, mut recv) = conn.accept_bi().await?;
 
         let mut doc = self.fork_doc().await;
@@ -150,7 +154,7 @@ impl TreesyncProtocol {
 
         conn.closed().await;
 
-        Ok(())
+        Ok(remote_id)
     }
 
     async fn update_files_from_doc(&self, doc: &Automerge) -> Result<()> {
@@ -183,9 +187,15 @@ impl TreesyncProtocol {
 
 impl ProtocolHandler for TreesyncProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), iroh::protocol::AcceptError> {
-        self.respond_sync(conn)
+        let remote_id = self.respond_sync(conn)
             .await
             .map_err(anyhow::Error::into_boxed_dyn_error)?;
+
+        let mut peers = self.connected_peers.lock().await;
+        if !peers.contains(&remote_id) {
+            peers.push(remote_id);
+            println!("✓ Peer connected: {}", remote_id);
+        }
 
         self.sync_finished
             .send(self.fork_doc().await)
